@@ -5,8 +5,12 @@ import { ImagePlus, Link2, Loader2, Plus, Trash2 } from "lucide-react";
 import { uploadFile } from "@/lib/upload";
 import type { AssessmentMedia } from "@/lib/assessmentMedia";
 
-export default function MediaGalleryField({ label, value, onChange, compact = false }: {
-  label: string; value: AssessmentMedia[]; onChange: (media: AssessmentMedia[]) => void; compact?: boolean;
+export default function MediaGalleryField({ label, value, onChange, compact = false, onUploadingChange }: {
+  label: string;
+  value: AssessmentMedia[];
+  onChange: (media: AssessmentMedia[]) => void;
+  compact?: boolean;
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -25,13 +29,17 @@ export default function MediaGalleryField({ label, value, onChange, compact = fa
     const invalid = files.find(file => !file.type.startsWith("image/") || file.size > 5 * 1024 * 1024);
     if (invalid) return setError("Use PNG, JPG, GIF, SVG or WebP images no larger than 5MB each.");
     setUploading(true);
+    onUploadingChange?.(true);
     try {
       const uploaded = await Promise.all(files.map(async file => ({
         url: await uploadFile(file), alt: file.name.replace(/\.[^.]+$/, ""),
       })));
       onChange([...latestMedia.current.filter(item => item.url), ...uploaded]);
     } catch (e) { setError(e instanceof Error ? e.message : "The images did not upload."); }
-    finally { setUploading(false); }
+    finally {
+      setUploading(false);
+      onUploadingChange?.(false);
+    }
   };
   return <div className="space-y-2">
     <div className="flex items-center justify-between gap-3">

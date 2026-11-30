@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import DashboardShell from "@/components/layout/DashboardShell";
 import AuthGuard from "@/components/AuthGuard";
 import Card from "@/components/ui/Card";
@@ -63,6 +63,24 @@ const arr = (v: unknown): string[] => {
   return [];
 };
 
+const mediaUrls = (media: AssessmentMedia[] | undefined): string[] =>
+  (media || []).map((item) => item.url.trim()).filter(Boolean);
+
+function assertQuestionMediaSaved(expected: Question, saved: Question): void {
+  const savedQuestionMedia = new Set(mediaUrls(saved.media));
+  if (mediaUrls(expected.media).some((url) => !savedQuestionMedia.has(url))) {
+    throw new Error("The question was returned without all of its images. It remains open so you can save it again.");
+  }
+
+  const optionCount = Math.max(expected.answers.length, expected.answerMedia?.length || 0);
+  for (let index = 0; index < optionCount; index += 1) {
+    const savedUrls = new Set(mediaUrls(saved.answerMedia?.[index]));
+    if (mediaUrls(expected.answerMedia?.[index]).some((url) => !savedUrls.has(url))) {
+      throw new Error(`Option ${String.fromCharCode(65 + index)} was returned without all of its images. It remains open so you can save it again.`);
+    }
+  }
+}
+
 export default function QuizDetailsPage() {
   const router = useRouter();
   const [quiz, setQuiz] = useState<Quiz | null>(null);
@@ -80,6 +98,8 @@ export default function QuizDetailsPage() {
   } | null>(null);
 
   const [editingQ, setEditingQ] = useState<number | null>(null);
+  const [editingUploads, setEditingUploads] = useState<Set<string>>(() => new Set());
+  const [newQuestionUploads, setNewQuestionUploads] = useState<Set<string>>(() => new Set());
   const blankQuestion = (): Question => ({ question: "", answers: ["", "", "", ""], correctAnswer: "", correctAnswerIndex: -1, explanation: "", hint: "", media: [], answerMedia: [[], [], [], []] });
   const [qForm, setQForm] = useState<Question>(blankQuestion());
   const [addingQ, setAddingQ] = useState(false);
@@ -170,28 +190,45 @@ export default function QuizDetailsPage() {
   };
 
   const startQEdit = (i: number) => {
+    if (editingUploads.size > 0 || newQuestionUploads.size > 0) {
+      setQuestionError("Wait for every image upload to finish before opening another question.");
+      return;
+    }
     const q = quiz?.questions?.[i];
     if (!q) return;
     const answers = [...(q.answers || ["", "", "", ""])]
     setQForm({ ...q, answers, media: questionMedia(q as unknown as Record<string, unknown>),
       answerMedia: answerMedia(q as unknown as Record<string, unknown>, answers.length) });
+    setEditingUploads(new Set());
     setEditingQ(i);
+  };
+
+  const trackUpload = (setter: Dispatch<SetStateAction<Set<string>>>, key: string, uploading: boolean) => {
+    setter((previous) => {
+      const next = new Set(previous);
+      if (uploading) next.add(key);
+      else next.delete(key);
+      return next;
+    });
   };
 
   const saveQ = async () => {
     if (!quiz || editingQ === null) return;
     setQuestionError("");
     setQuestionNotice("");
+    if (editingUploads.size > 0) return setQuestionError("Wait for every image upload to finish before saving this question.");
     if (!questionHasContent(qForm as unknown as Record<string, unknown>)) return setQuestionError("Add question text or at least one question image.");
     const answerCount = qForm.answers.filter((answer, index) => answerHasContent(answer, qForm.answerMedia?.[index])).length;
     if (answerCount < 2 || (qForm.correctAnswerIndex ?? -1) < 0) return setQuestionError("Add at least two text or image options and select the correct option.");
     setSaving(true);
     try {
       const questions = [...(quiz.questions || [])];
-      questions[editingQ] = { ...qForm, image: qForm.media?.[0]?.url || "", imageTitle: qForm.media?.[0]?.title || "" };
+      const expected = normalizeExamQuestions([{ ...qForm, image: qForm.media?.[0]?.url || "", imageTitle: qForm.media?.[0]?.title || "" }])[0] as unknown as Question;
+      questions[editingQ] = expected;
       const response = await api.put(`/update-exam/${quiz._id}`, { questions });
       const saved = normalizeExamQuestions(response.data?.exam?.questions) as unknown as Question[];
       if (saved.length !== questions.length) throw new Error(`Expected ${questions.length} questions but the database returned ${saved.length}.`);
+      assertQuestionMediaSaved(expected, saved[editingQ]);
       setQuiz({ ...response.data.exam, questions: saved });
       setEditingQ(null);
       setQuestionNotice(`Question saved. This assessment has ${saved.length} question${saved.length === 1 ? "" : "s"}.`);
@@ -203,7 +240,12 @@ export default function QuizDetailsPage() {
   };
 
   const deleteQ = async (i: number) => {
-    if (!quiz || !confirm("Delete this question?")) return;
+    if (!quiz) return;
+    if (editingUploads.size > 0 || newQuestionUploads.size > 0) {
+      setQuestionError("Wait for every image upload to finish before deleting a question.");
+      return;
+    }
+    if (!confirm("Delete this question?")) return;
     const questions = [...(quiz.questions || [])];
     questions.splice(i, 1);
     await api.put(`/update-exam/${quiz._id}`, { questions });
@@ -214,17 +256,21 @@ export default function QuizDetailsPage() {
     if (!quiz) return;
     setQuestionError("");
     setQuestionNotice("");
+    if (newQuestionUploads.size > 0) return setQuestionError("Wait for every image upload to finish before saving this question.");
     if (!questionHasContent(newQ as unknown as Record<string, unknown>)) return setQuestionError("Add question text or at least one question image.");
     const answerCount = newQ.answers.filter((answer, index) => answerHasContent(answer, newQ.answerMedia?.[index])).length;
     if (answerCount < 2 || (newQ.correctAnswerIndex ?? -1) < 0) return setQuestionError("Add at least two text or image options and select the correct option.");
     setSaving(true);
     try {
-      const questions = [...(quiz.questions || []), { ...newQ, image: newQ.media?.[0]?.url || "", imageTitle: newQ.media?.[0]?.title || "" }];
+      const expected = normalizeExamQuestions([{ ...newQ, image: newQ.media?.[0]?.url || "", imageTitle: newQ.media?.[0]?.title || "" }])[0] as unknown as Question;
+      const questions = [...(quiz.questions || []), expected];
       const response = await api.put(`/update-exam/${quiz._id}`, { questions });
       const saved = normalizeExamQuestions(response.data?.exam?.questions) as unknown as Question[];
       if (saved.length !== questions.length) throw new Error(`Expected ${questions.length} questions but the database returned ${saved.length}.`);
+      assertQuestionMediaSaved(expected, saved[saved.length - 1]);
       setQuiz({ ...response.data.exam, questions: saved });
       setNewQ(blankQuestion());
+      setNewQuestionUploads(new Set());
       setAddingQ(false);
       setQuestionNotice(`Question saved. This assessment now has ${saved.length} questions.`);
     } catch (error) {
@@ -455,7 +501,8 @@ export default function QuizDetailsPage() {
                     {generatingAI ? "Generating..." : "Generate AI content"}
                   </Button>
                 )}
-                <Button size="sm" onClick={() => { setAddingQ(true); setQuestionError(""); setQuestionNotice(""); }}><Plus size={13} /> New question</Button>
+                <Button size="sm" disabled={saving || editingUploads.size > 0 || newQuestionUploads.size > 0}
+                  onClick={() => { setAddingQ(true); setNewQuestionUploads(new Set()); setQuestionError(""); setQuestionNotice(""); }}><Plus size={13} /> New question</Button>
               </div>
             )}
           >
@@ -484,13 +531,19 @@ export default function QuizDetailsPage() {
                     <div className="flex items-center gap-1 shrink-0">
                       {editingQ === i ? (
                         <>
-                          <Button size="sm" onClick={saveQ} disabled={saving}>{saving ? "..." : <Check size={12} />}</Button>
-                          <Button variant="ghost" size="sm" onClick={() => setEditingQ(null)}><X size={12} /></Button>
+                          <Button size="sm" onClick={saveQ} disabled={saving || editingUploads.size > 0}
+                            title={editingUploads.size > 0 ? "Wait for image uploads to finish" : "Save question"}>
+                            {saving ? "..." : editingUploads.size > 0 ? "Uploading..." : <Check size={12} />}
+                          </Button>
+                          <Button variant="ghost" size="sm" disabled={saving || editingUploads.size > 0}
+                            onClick={() => { setEditingQ(null); setEditingUploads(new Set()); }}><X size={12} /></Button>
                         </>
                       ) : (
                         <>
-                          <button onClick={() => startQEdit(i)} className="p-1.5 text-muted hover:text-ink rounded"><Edit2 size={13} /></button>
-                          <button onClick={() => deleteQ(i)} className="p-1.5 text-muted hover:text-red-600 rounded"><Trash2 size={13} /></button>
+                          <button disabled={saving || editingUploads.size > 0 || newQuestionUploads.size > 0}
+                            onClick={() => startQEdit(i)} className="p-1.5 text-muted hover:text-ink rounded disabled:opacity-40"><Edit2 size={13} /></button>
+                          <button disabled={saving || editingUploads.size > 0 || newQuestionUploads.size > 0}
+                            onClick={() => deleteQ(i)} className="p-1.5 text-muted hover:text-red-600 rounded disabled:opacity-40"><Trash2 size={13} /></button>
                         </>
                       )}
                     </div>
@@ -504,7 +557,8 @@ export default function QuizDetailsPage() {
                           className="w-full border border-border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary/30 resize-none" />
                       </div>
                       <MediaGalleryField compact label="Question images" value={qForm.media || []}
-                        onChange={(media) => setQForm((previous) => ({ ...previous, media }))} />
+                        onChange={(media) => setQForm((previous) => ({ ...previous, media }))}
+                        onUploadingChange={(uploading) => trackUpload(setEditingUploads, "question", uploading)} />
                       {qForm.answers.map((ans, ai) => (
                         <div key={ai} className="space-y-1">
                           <label className="text-xs font-medium text-muted">Option {ai + 1}</label>
@@ -514,7 +568,7 @@ export default function QuizDetailsPage() {
                           <MediaGalleryField compact label={`Images for option ${String.fromCharCode(65 + ai)}`}
                             value={qForm.answerMedia?.[ai] || []} onChange={(media) => {
                               setQForm((previous) => { const next = [...(previous.answerMedia || previous.answers.map(() => []))]; next[ai] = media; return { ...previous, answerMedia: next }; });
-                            }} />
+                            }} onUploadingChange={(uploading) => trackUpload(setEditingUploads, `answer-${ai}`, uploading)} />
                         </div>
                       ))}
                       <div className="space-y-1">
@@ -541,10 +595,17 @@ export default function QuizDetailsPage() {
                   ) : (
                     <div className="px-4 py-3 space-y-1">
                       {q.answers.map((a, ai) => (
-                        <div key={ai} className={`flex items-center gap-2 text-sm py-1 px-2 rounded-lg ${ai === q.correctAnswerIndex ? "bg-emerald-50 text-emerald-800 font-medium" : "text-muted"}`}>
+                        <div key={ai} className={`flex items-start gap-2 text-sm py-2 px-2 rounded-lg ${ai === q.correctAnswerIndex ? "bg-emerald-50 text-emerald-800 font-medium" : "text-muted"}`}>
                           <span className="w-5 h-5 rounded-full border border-current flex items-center justify-center text-xs shrink-0">{String.fromCharCode(65 + ai)}</span>
-                          <span>{a.replace(/<[^>]+>/g, " ").trim()}</span>
-                          {(q.answerMedia?.[ai] || []).length > 0 && <span className="text-xs text-blue-600">{q.answerMedia?.[ai].length} image(s)</span>}
+                          <div className="flex-1 min-w-0 space-y-2">
+                            {a.replace(/<[^>]+>/g, " ").trim() && <span className="block">{a.replace(/<[^>]+>/g, " ").trim()}</span>}
+                            {(q.answerMedia?.[ai] || []).length > 0 && <div className="flex flex-wrap gap-2">
+                              {(q.answerMedia?.[ai] || []).map((item, imageIndex) => <img key={`${item.url}-${imageIndex}`}
+                                src={item.url} alt={item.alt || item.title || `Option ${String.fromCharCode(65 + ai)} image ${imageIndex + 1}`}
+                                title={item.title || item.alt || ""}
+                                className="h-16 w-24 rounded-lg border border-border bg-white object-contain" />)}
+                            </div>}
+                          </div>
                           {ai === q.correctAnswerIndex && <Check size={12} className="ml-auto" />}
                         </div>
                       ))}
@@ -571,7 +632,8 @@ export default function QuizDetailsPage() {
                       className="w-full border border-border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary/30 resize-none" />
                   </div>
                   <MediaGalleryField compact label="Question images" value={newQ.media || []}
-                    onChange={(media) => setNewQ((previous) => ({ ...previous, media }))} />
+                    onChange={(media) => setNewQ((previous) => ({ ...previous, media }))}
+                    onUploadingChange={(uploading) => trackUpload(setNewQuestionUploads, "question", uploading)} />
                   {newQ.answers.map((a, ai) => (
                     <div key={ai} className="space-y-1">
                       <label className="text-xs font-medium text-muted">Option {ai + 1}</label>
@@ -581,7 +643,7 @@ export default function QuizDetailsPage() {
                       <MediaGalleryField compact label={`Images for option ${String.fromCharCode(65 + ai)}`}
                         value={newQ.answerMedia?.[ai] || []} onChange={(media) => {
                           setNewQ((previous) => { const next = [...(previous.answerMedia || previous.answers.map(() => []))]; next[ai] = media; return { ...previous, answerMedia: next }; });
-                        }} />
+                        }} onUploadingChange={(uploading) => trackUpload(setNewQuestionUploads, `answer-${ai}`, uploading)} />
                     </div>
                   ))}
                   <div className="space-y-1">
@@ -605,8 +667,11 @@ export default function QuizDetailsPage() {
                       className="w-full border border-border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary/30 resize-none" />
                   </div>
                   <div className="flex gap-2 pt-2">
-                    <Button size="sm" onClick={addQuestion} disabled={saving}>{saving ? "Saving question..." : "Save question"}</Button>
-                    <Button variant="ghost" size="sm" onClick={() => setAddingQ(false)}>Cancel</Button>
+                    <Button size="sm" onClick={addQuestion} disabled={saving || newQuestionUploads.size > 0}>
+                      {saving ? "Saving question..." : newQuestionUploads.size > 0 ? "Uploading images..." : "Save question"}
+                    </Button>
+                    <Button variant="ghost" size="sm" disabled={saving || newQuestionUploads.size > 0}
+                      onClick={() => { setAddingQ(false); setNewQuestionUploads(new Set()); }}>Cancel</Button>
                   </div>
                 </div>
               )}
