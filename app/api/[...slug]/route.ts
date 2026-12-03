@@ -38,6 +38,19 @@ function err(msg: string, status = 400) {
 // this branch identically, so nothing else changes.
 const OPAQUE_KEYS = new Set(["answers"]);
 
+function camValue(value: unknown): unknown {
+  // JSON fields can contain arrays inside arrays. In particular,
+  // questions[].answerMedia is AssessmentMedia[][] (one image list per
+  // option). Calling cam() directly on an inner array turns its numeric keys
+  // into an object such as { "0": {...} }, so the admin receives no usable
+  // answer-image array even though Postgres stored it correctly.
+  if (Array.isArray(value)) return value.map(camValue);
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return cam(value as Record<string, unknown>);
+  }
+  return value;
+}
+
 function cam(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -51,15 +64,7 @@ function cam(obj: Record<string, unknown>): Record<string, unknown> {
       continue;
     }
     const camel = k.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
-    if (Array.isArray(v)) {
-      out[camel] = v.map((item) =>
-        item && typeof item === "object" ? cam(item as Record<string, unknown>) : item
-      );
-    } else if (v && typeof v === "object" && !(v instanceof Date)) {
-      out[camel] = cam(v as Record<string, unknown>);
-    } else {
-      out[camel] = v;
-    }
+    out[camel] = camValue(v);
   }
   return out;
 }
